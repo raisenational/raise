@@ -36,7 +36,7 @@ const serverlessConfiguration: AWS = {
 	],
 	provider: {
 		name: 'aws',
-		runtime: 'nodejs22.x',
+		runtime: 'nodejs26.x',
 		region: 'eu-west-1',
 		stage: env.STAGE,
 	},
