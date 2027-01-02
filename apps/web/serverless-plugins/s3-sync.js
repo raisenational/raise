@@ -6,7 +6,11 @@
 //   custom.s3Sync: [{bucketName, localDir, params: [{'glob': {CacheControl: '...'}}]}]
 //
 // For each bucket it uploads new or changed files (setting Content-Type and any matching
-// params), and deletes objects that no longer exist locally.
+// params), and deletes objects that no longer exist locally. Files that haven't changed are
+// skipped, so changes to params only apply to files whose content changes too.
+//
+// It also empties the buckets before `serverless remove`, as CloudFormation can't delete
+// buckets with objects in them.
 
 const {createHash} = require('node:crypto');
 const {readFile, readdir} = require('node:fs/promises');
@@ -41,6 +45,20 @@ const listRemoteObjects = async (s3, bucket) => {
 	return etags;
 };
 
+const deleteObjects = async (s3, bucket, keys) => {
+	for (let i = 0; i < keys.length; i += 1000) {
+		// eslint-disable-next-line no-await-in-loop
+		const res = await s3.send(new DeleteObjectsCommand({
+			Bucket: bucket,
+			Delete: {Objects: keys.slice(i, i + 1000).map((Key) => ({Key}))},
+		}));
+		// S3 reports failures to delete individual objects in a successful response
+		if (res.Errors?.length) {
+			throw new Error(`s3-sync: ${bucket}: failed to delete ${res.Errors.length} objects, including ${res.Errors[0].Key}: ${res.Errors[0].Message}`);
+		}
+	}
+};
+
 const runWithConcurrency = async (items, limit, fn) => {
 	const queue = [...items];
 	await Promise.all(Array.from({length: Math.min(limit, queue.length)}, async () => {
@@ -57,19 +75,52 @@ class S3SyncPlugin {
 		this.log = log;
 		this.hooks = {
 			'after:deploy:deploy': async () => this.sync(),
+			'before:remove:remove': async () => this.empty(),
 		};
 	}
 
-	async sync() {
-		const configs = this.serverless.service.custom?.s3Sync ?? [];
+	get configs() {
+		return this.serverless.service.custom?.s3Sync ?? [];
+	}
+
+	async createS3Client() {
 		const provider = this.serverless.getProvider('aws');
-		const s3 = new S3Client(await provider.getAwsSdkV3Config());
+		return new S3Client(await provider.getAwsSdkV3Config());
+	}
+
+	async empty() {
+		const s3 = await this.createS3Client();
+
+		for (const {bucketName} of this.configs) {
+			try {
+				// eslint-disable-next-line no-await-in-loop
+				const keys = [...(await listRemoteObjects(s3, bucketName)).keys()];
+				// eslint-disable-next-line no-await-in-loop
+				await deleteObjects(s3, bucketName, keys);
+				this.log.notice(`s3-sync: ${bucketName}: emptied, deleted ${keys.length}`);
+			} catch (err) {
+				// For example, if an earlier remove deleted the bucket but then failed
+				if (err.name !== 'NoSuchBucket') {
+					throw err;
+				}
+
+				this.log.notice(`s3-sync: ${bucketName}: doesn't exist, so nothing to empty`);
+			}
+		}
+	}
+
+	async sync() {
+		const s3 = await this.createS3Client();
 		const {default: mime} = await import('mime');
 
-		for (const {bucketName, localDir, params = []} of configs) {
+		for (const {bucketName, localDir, params = []} of this.configs) {
 			const dir = path.resolve(this.serverless.serviceDir, localDir);
 			// eslint-disable-next-line no-await-in-loop
 			const [localFiles, remote] = await Promise.all([listLocalFiles(dir), listRemoteObjects(s3, bucketName)]);
+
+			if (localFiles.length === 0) {
+				throw new Error(`s3-sync: ${dir} is empty, so refusing to delete everything in ${bucketName}`);
+			}
 
 			let uploaded = 0;
 			// eslint-disable-next-line no-await-in-loop
@@ -95,13 +146,8 @@ class S3SyncPlugin {
 
 			const localSet = new Set(localFiles);
 			const toDelete = [...remote.keys()].filter((key) => !localSet.has(key));
-			for (let i = 0; i < toDelete.length; i += 1000) {
-				// eslint-disable-next-line no-await-in-loop
-				await s3.send(new DeleteObjectsCommand({
-					Bucket: bucketName,
-					Delete: {Objects: toDelete.slice(i, i + 1000).map((Key) => ({Key}))},
-				}));
-			}
+			// eslint-disable-next-line no-await-in-loop
+			await deleteObjects(s3, bucketName, toDelete);
 
 			this.log.notice(`s3-sync: ${bucketName}: uploaded ${uploaded}, unchanged ${localFiles.length - uploaded}, deleted ${toDelete.length}`);
 		}
