@@ -85,6 +85,14 @@ class S3SyncPlugin {
 
 	async createS3Client() {
 		const provider = this.serverless.getProvider('aws');
+
+		// --stage changes which stack is used, but the bucket names come from the built env, so
+		// without this we could change another stage's buckets
+		const builtStage = this.serverless.service.provider.stage;
+		if (provider.getStage() !== builtStage) {
+			throw new Error(`s3-sync: the stage is ${provider.getStage()}, but src/env/env.ts is for ${builtStage}`);
+		}
+
 		return new S3Client(await provider.getAwsSdkV3Config());
 	}
 
